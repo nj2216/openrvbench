@@ -55,6 +55,9 @@ BENCH_REGISTRY = {
     "ai":      ("bench_ai",      "AI Inference (GEMM proxy + llama.cpp/ONNX)",   600),
     "thermal":    ("bench_thermal",     "Thermal (60 s stress + throttle detection)",   120),
     "extensions": ("bench_extensions", "Extension (auto-detect + per-extension tests)",  120),
+    # Reuses the bench_extensions binary — compliance metrics are emitted
+    # alongside the extension benchmarks.
+    "compliance": ("bench_extensions", "Profile compliance (RVA23U64 / RVB23U64)",       120),
 }
 
 ALL_BENCHES = list(BENCH_REGISTRY.keys())
@@ -544,6 +547,86 @@ def cmd_run(args):
     print()
 
 # ─────────────────────────────────────────────────────────────────────────────
+# COMPLIANCE SUBCOMMAND
+# ─────────────────────────────────────────────────────────────────────────────
+# Maps --profile names to the compliance_<profile>_ metric prefix
+PROFILE_ARG_MAP = {
+    "rva23": "rva23u64",
+    "rvb23": "rvb23u64",
+}
+
+def _compliance_profiles(result: dict) -> dict:
+    """Extract {profile: {passed, missing, missing_count, note}} from metrics."""
+    profiles = {}
+    for m in result.get("metrics", []):
+        name = m.get("name", "")
+        if not name.startswith("compliance_"):
+            continue
+        parts = name.split("_")
+        if len(parts) < 3:
+            continue
+        # metric names look like compliance_<profile>_<suffix> where <profile>
+        # has no underscores (e.g. compliance_rva23u64_missing_count)
+        prof   = parts[1]
+        suffix = "_".join(parts[2:])
+        entry  = profiles.setdefault(prof, {})
+        if suffix == "pass":
+            # result_writer.h emits JSON booleans — accept only real True
+            entry["passed"] = m.get("value") is True
+        elif suffix == "missing":
+            entry["missing"] = [e for e in str(m.get("value", "")).split(",")
+                                if e]
+        elif suffix == "missing_count":
+            entry["missing_count"] = int(m.get("value") or 0)
+        elif suffix == "note":
+            entry["note"] = str(m.get("value", ""))
+    return profiles
+
+def print_compliance_summary(profiles: dict):
+    print()
+    print(bold("─── RISC-V Profile Compliance " + "─" * 41))
+    for prof in sorted(profiles):
+        c      = profiles[prof]
+        ok     = c.get("passed", False)
+        status = green("PASS") if ok else red("FAIL")
+        print(f"  {bold(prof.upper()):<20} {status}")
+        if not ok:
+            for ext in c.get("missing", []):
+                print(f"    {red('•')} missing: {ext}")
+        note = c.get("note", "")
+        if note:
+            print(f"  {dim(note)}")
+    print()
+
+def cmd_compliance(args):
+    bench_dir = find_bench_dir()
+
+    result = run_bench("compliance", bench_dir,
+                       timeout=getattr(args, "timeout", None))
+    if result.get("error") and not result.get("passed"):
+        print(red(f"Error: {result.get('error')}"))
+        sys.exit(1)
+
+    profiles = _compliance_profiles(result)
+
+    # Filter to requested profile(s)
+    sel = args.profile.lower()
+    if sel != "all":
+        prefix = PROFILE_ARG_MAP.get(sel, sel)
+        profiles = {k: v for k, v in profiles.items() if k == prefix}
+        if not profiles:
+            print(red(f"Profile '{sel}' not found in results."))
+            print(f"Available: all, {', '.join(PROFILE_ARG_MAP)}")
+            sys.exit(1)
+
+    print_compliance_summary(profiles)
+
+    # Non-zero exit if any requested profile fails — usable in CI:
+    #   openrvbench compliance --profile rva23 || echo "not compliant"
+    if any(not c.get("passed", False) for c in profiles.values()):
+        sys.exit(1)
+
+# ─────────────────────────────────────────────────────────────────────────────
 # REPORT SUBCOMMAND
 # ─────────────────────────────────────────────────────────────────────────────
 def cmd_report(args):
@@ -865,6 +948,8 @@ def build_parser() -> argparse.ArgumentParser:
           openrvbench run cpu,memory,crypto
           openrvbench run ai --model-dir /path/to/models
           openrvbench run all --include-thermal --html report.html
+          openrvbench compliance
+          openrvbench compliance --profile rva23
           openrvbench compare results/
           openrvbench report results/OrangePiRV2_20250301.json
           openrvbench leaderboard results/
@@ -907,6 +992,15 @@ def build_parser() -> argparse.ArgumentParser:
     lb_p.add_argument("path", nargs="?", default="results/",
                       help="Results directory (default: results/)")
 
+    # compliance
+    comp_p = sub.add_parser("compliance",
+                            help="Check RISC-V profile compliance (RVA23U64 / RVB23U64)")
+    comp_p.add_argument("--profile", default="all",
+                        choices=["all", "rva23", "rvb23"],
+                        help="Profile to check (default: all)")
+    comp_p.add_argument("--timeout", type=int, default=None,
+                        help="Override timeout (seconds) for the benchmark")
+
     # info
     sub.add_parser("info", help="Show system information and available benchmarks")
 
@@ -924,6 +1018,8 @@ def main():
         cmd_report(args)
     elif args.command == "leaderboard":
         cmd_leaderboard(args)
+    elif args.command == "compliance":
+        cmd_compliance(args)
     elif args.command == "info":
         cmd_info(args)
     else:

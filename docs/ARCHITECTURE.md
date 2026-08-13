@@ -93,6 +93,38 @@ bench binary stdout
     → generate_html_report() → report.html  (if --html flag)
 ```
 
+### Compliance Data Flow
+
+`openrvbench compliance` reuses the `bench_extensions` binary, which
+detects the ISA and compares it against a data-driven `ProfileSpec` table
+(RVA23U64, RVB23U64) before emitting its verdict as `compliance_*` metrics:
+
+```
+openrvbench compliance [--profile rva23|rvb23|all]
+        │
+        └── run bench_extensions binary  ← C++ subprocess
+                  │
+                  ├── detect_isa()       ← isa line in /proc/cpuinfo
+                  │         │
+                  │         ▼
+                  ├── check_compliance() ← compare against ProfileSpec table
+                  │         │            (mandatory extensions + optional groups)
+                  │         ▼
+                  └── compliance_<profile>_pass / _missing / _missing_count
+                            │ JSON to stdout
+                    Python parses compliance_* metrics
+                            │
+                    pretty-print PASS/FAIL table
+                            │
+                    exit 0 if all requested profiles pass, else 1 (CI use)
+```
+
+Only user-mode (U64) mandatory extensions are checked — supervisor-mode
+(S64) extensions (Zifencei, Sv39, Sstc, ...) are not visible in the ISA
+string and would need a separate detection path (kernel version /
+device-tree). Adding a future profile only requires a new `ProfileSpec`
+entry in `benchmarks/extensions/extensions_bench.cpp`.
+
 ---
 
 ## RVV Build Strategy

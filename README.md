@@ -72,10 +72,14 @@ openrvbench run ai --model-dir /path/to/models
 # 5. View system info
 openrvbench info
 
-# 6. Compare results across boards
+# 6. Check RISC-V profile compliance (RVA23U64 / RVB23U64)
+openrvbench compliance
+openrvbench compliance --profile rva23
+
+# 7. Compare results across boards
 openrvbench compare results/
 
-# 7. Generate HTML report
+# 8. Generate HTML report
 openrvbench report results/OrangePiRV2_20250301.json
 ```
 
@@ -151,6 +155,15 @@ openrvbench report results/OrangePiRV2_20250301.json
 - **60-second CPU stress** — all cores, FPU-heavy workload
 - **Temperature monitoring** — peak, average, idle, cooldown
 - **Throttle detection** — reports throttling percentage
+
+### ✅ Profile Compliance (`openrvbench compliance`)
+- **RVA23U64 / RVB23U64 checks** — compares the detected ISA against the
+  RISC-V application-processor profiles (riscv-profiles)
+- **Data-driven** — profiles are declared in a `ProfileSpec` table in
+  `bench_extensions`; new profiles only need a new table entry
+- **CI-friendly** — exits non-zero if any requested profile fails
+- **Scope** — user-mode (U64) mandatory extensions only; supervisor-mode
+  (S64) extensions are not visible in the /proc/cpuinfo ISA string
 
 ---
 
@@ -310,6 +323,10 @@ openrvbench run all --include-thermal   Include 60s thermal stress
 openrvbench run all --html report.html  Generate HTML report after run
 openrvbench run all --json              Also print full JSON to stdout
 openrvbench run ai --model-dir DIR      Specify AI model directory
+
+openrvbench compliance                  Check RVA23U64 + RVB23U64 profile compliance
+openrvbench compliance --profile rva23  Check only RVA23U64 (exit 1 if non-compliant)
+openrvbench compliance --profile rvb23  Check only RVB23U64
 
 openrvbench compare results/            Compare all results in directory
 openrvbench report results/file.json    Generate HTML from saved result

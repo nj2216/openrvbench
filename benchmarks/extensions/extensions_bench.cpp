@@ -20,6 +20,9 @@
 //   Zicond — conditional zero ops (czero.eqz, czero.nez)
 //   V   — vector extension (summary from bench_vector)
 //
+// Also checks RISC-V application-processor profile compliance (RVA23U64,
+// RVB23U64) against the detected ISA — see the PROFILE_TABLE below.
+//
 // Output: JSON BenchResult to stdout
 // ─────────────────────────────────────────────────────────────────────────────
 #include <iostream>
@@ -29,9 +32,10 @@
 #include <fstream>
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstring>
 #include <cstdint>
+#include <cctype>
+#include <cstdlib>
 #include <numeric>
 #include <functional>
 #include <thread>
@@ -64,6 +68,7 @@ struct ISAInfo {
     // Single-letter base/standard extensions
     bool has_M = false, has_A = false, has_F = false;
     bool has_D = false, has_C = false, has_V = false;
+    bool has_B = false;  // bit-manip bundle (Zba + Zbb + Zbs)
     // Z-extensions
     bool has_Zba = false, has_Zbb = false, has_Zbc = false, has_Zbs = false;
     bool has_Zfh = false, has_Zvfh = false;
@@ -71,11 +76,26 @@ struct ISAInfo {
     bool has_Zkt    = false;
     bool has_Zbkb   = false, has_Zbkc = false;
     bool has_Zknd   = false, has_Zkne = false, has_Zknh = false;
+    // RVA23U64 / RVB23U64 profile extensions
+    bool has_Zicsr       = false, has_Zicntr   = false;
+    bool has_Ziccif      = false, has_Ziccrse  = false;
+    bool has_Ziccamoa    = false, has_Zicclsm  = false;
+    bool has_Za64rs      = false, has_Zihintpause = false;
+    bool has_Zic64b      = false;
+    bool has_Zicbom      = false, has_Zicbop = false, has_Zicboz = false;
+    bool has_Zfhmin      = false, has_Zihintntl = false;
+    bool has_Zimop       = false, has_Zcmop  = false;
+    bool has_Zcb         = false, has_Zfa    = false;
+    bool has_Zawrs       = false;
+    bool has_Zvfhmin     = false, has_Zvbb   = false;
+    bool has_Zvkt        = false, has_Supm   = false;
+    bool has_Zihpm       = false;
 };
 
 static ISAInfo detect_isa() {
     ISAInfo info;
-    std::ifstream f("/proc/cpuinfo");
+    const char* cpuinfo = std::getenv("OPENRV_CPUINFO");
+    std::ifstream f(cpuinfo && *cpuinfo ? cpuinfo : "/proc/cpuinfo");
     if (!f.is_open()) return info;
 
     std::string line;
@@ -146,9 +166,234 @@ static ISAInfo detect_isa() {
         info.has_Zkne   = has_zext("zkne");
         info.has_Zknh   = has_zext("zknh");
 
+        // ── Profile extensions (RVA23U64 / RVB23U64) ──────────────────────
+        // TODO: supervisor-mode (S64) profile extensions (Zifencei, Sv39,
+        // Sstc, ...) are not visible in the user-mode `isa` string and are
+        // intentionally excluded — they'd need a separate detection path
+        // (e.g. kernel version / device-tree) if added later.
+        info.has_B           = has_single('b') ||
+                               (info.has_Zba && info.has_Zbb && info.has_Zbs);
+        info.has_Zicsr       = has_zext("zicsr");
+        info.has_Zicntr      = has_zext("zicntr");
+        info.has_Ziccif      = has_zext("ziccif");
+        info.has_Ziccrse     = has_zext("ziccrse");
+        info.has_Ziccamoa    = has_zext("ziccamoa");
+        info.has_Zicclsm     = has_zext("zicclsm");
+        info.has_Za64rs      = has_zext("za64rs");
+        info.has_Zihintpause = has_zext("zihintpause");
+        info.has_Zic64b      = has_zext("zic64b");
+        info.has_Zicbom      = has_zext("zicbom");
+        info.has_Zicbop      = has_zext("zicbop");
+        info.has_Zicboz      = has_zext("zicboz");
+        info.has_Zfhmin      = has_zext("zfhmin");
+        info.has_Zihintntl   = has_zext("zihintntl");
+        info.has_Zimop       = has_zext("zimop");
+        info.has_Zcmop       = has_zext("zcmop");
+        info.has_Zcb         = has_zext("zcb");
+        info.has_Zfa         = has_zext("zfa");
+        info.has_Zawrs       = has_zext("zawrs");
+        info.has_Zvfhmin     = has_zext("zvfhmin");
+        info.has_Zvbb        = has_zext("zvbb");
+        info.has_Zvkt        = has_zext("zvkt");
+        info.has_Supm        = has_zext("supm");
+        info.has_Zihpm       = has_zext("zihpm");
+
         break;  // only need first CPU entry
     }
     return info;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PROFILE COMPLIANCE
+// Data-driven check of the detected ISA against the RISC-V application-
+// processor profiles (https://github.com/riscv/riscv-profiles).
+// Only user-mode (U64) mandatory extensions are checked — the ones
+// discoverable from the `isa` line in /proc/cpuinfo. Supervisor-mode (S64)
+// extensions (Zifencei, Sv39, Sstc, ...) are not visible in that string and
+// are excluded; see the TODO note in detect_isa().
+//
+// Adding a future profile (e.g. RVA20U64, RVM23) only requires a new
+// ProfileSpec entry below — no new detection logic, as long as its
+// extensions are already covered by ISAInfo.
+// ─────────────────────────────────────────────────────────────────────────────
+struct ProfileSpec {
+    std::string                             name;            // "RVA23U64"
+    std::vector<std::string>                mandatory;       // all required
+    std::vector<std::vector<std::string>>   optional_groups; // ≥1 of each,
+                                                             // informational
+};
+
+struct ComplianceResult {
+    std::string              profile;           // profile name
+    bool                     passed;            // overall pass/fail
+    std::vector<std::string> missing_mandatory; // absent mandatory exts
+    std::vector<std::string> present_optional;  // satisfied optional groups
+};
+
+// Extensions that are PMA/memory-system properties and are not always
+// exposed as literal ISA-string tokens on real hardware. A missing token is
+// reported as a caveat in the compliance note rather than silently failing.
+static bool is_pma_property(const std::string& ext) {
+    return ext == "Ziccif"  || ext == "Ziccrse" ||
+           ext == "Ziccamoa" || ext == "Zicclsm" || ext == "Za64rs";
+}
+
+// True if the named extension was detected in the ISA string.
+static bool ext_present(const ISAInfo& isa, const std::string& name) {
+    if (name == "M")           return isa.has_M;
+    if (name == "A")           return isa.has_A;
+    if (name == "F")           return isa.has_F;
+    if (name == "D")           return isa.has_D;
+    if (name == "C")           return isa.has_C;
+    if (name == "V")           return isa.has_V;
+    if (name == "B")           return isa.has_B;
+    if (name == "Zicsr")       return isa.has_Zicsr;
+    if (name == "Zicntr")      return isa.has_Zicntr;
+    if (name == "Zihpm")       return isa.has_Zihpm;
+    if (name == "Ziccif")      return isa.has_Ziccif;
+    if (name == "Ziccrse")     return isa.has_Ziccrse;
+    if (name == "Ziccamoa")    return isa.has_Ziccamoa;
+    if (name == "Zicclsm")     return isa.has_Zicclsm;
+    if (name == "Za64rs")      return isa.has_Za64rs;
+    if (name == "Zihintpause") return isa.has_Zihintpause;
+    if (name == "Zic64b")      return isa.has_Zic64b;
+    if (name == "Zicbom")      return isa.has_Zicbom;
+    if (name == "Zicbop")      return isa.has_Zicbop;
+    if (name == "Zicboz")      return isa.has_Zicboz;
+    if (name == "Zfhmin")      return isa.has_Zfhmin;
+    if (name == "Zkt")         return isa.has_Zkt;
+    if (name == "Zvfhmin")     return isa.has_Zvfhmin;
+    if (name == "Zvbb")        return isa.has_Zvbb;
+    if (name == "Zvkt")        return isa.has_Zvkt;
+    if (name == "Zihintntl")   return isa.has_Zihintntl;
+    if (name == "Zicond")      return isa.has_Zicond;
+    if (name == "Zimop")       return isa.has_Zimop;
+    if (name == "Zcmop")       return isa.has_Zcmop;
+    if (name == "Zcb")         return isa.has_Zcb;
+    if (name == "Zfa")         return isa.has_Zfa;
+    if (name == "Zawrs")       return isa.has_Zawrs;
+    if (name == "Supm")        return isa.has_Supm;
+
+    // Fallback: for extensions not explicitly modeled in ISAInfo (e.g. Zvkng),
+    // check for an exact _ext_ token in the raw ISA string.
+    std::string isa_str = isa.raw_isa;
+    std::transform(isa_str.begin(), isa_str.end(), isa_str.begin(), ::tolower);
+    std::string ext = name;
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    if (isa_str.find("_" + ext + "_") != std::string::npos) return true;
+    if (isa_str.size() >= ext.size() + 1 &&
+        isa_str.substr(isa_str.size() - ext.size() - 1) == "_" + ext) return true;
+    return false;
+}
+
+static const std::vector<ProfileSpec> PROFILE_TABLE = {
+    {
+        "RVA23U64",
+        {   // mandatory extensions
+            "M", "A", "F", "D", "C", "B", "Zicsr", "Zicntr", "Zihpm",
+            "Ziccif", "Ziccrse", "Ziccamoa", "Zicclsm", "Za64rs",
+            "Zihintpause", "Zic64b", "Zicbom", "Zicbop", "Zicboz",
+            "Zfhmin", "Zkt", "V", "Zvfhmin", "Zvbb", "Zvkt",
+            "Zihintntl", "Zicond", "Zimop", "Zcmop", "Zcb", "Zfa",
+            "Zawrs", "Supm",
+        },
+        {   // optional groups ("at least one of") — informational only
+            {"Zvkng", "Zvksg"},   // localized crypto options
+        },
+    },
+    {
+        "RVB23U64",
+        {   // mandatory extensions (RVA23U64 minus the expansion options)
+            "M", "A", "F", "D", "C", "B", "Zicsr", "Zicntr", "Zihpm",
+            "Ziccif", "Ziccrse", "Ziccamoa", "Zicclsm", "Za64rs",
+            "Zihintpause", "Zic64b", "Zicbom", "Zicbop", "Zicboz",
+            "Zkt", "Zihintntl", "Zicond", "Zimop", "Zcmop", "Zcb",
+            "Zfa", "Zawrs",
+        },
+        {   // expansion options — informational only, never required
+            {"Zfhmin"}, {"V"}, {"Zvfhmin"}, {"Zvbb"}, {"Zvkt"}, {"Supm"},
+            {"Zvkng", "Zvksg"},
+        },
+    },
+};
+
+static ComplianceResult check_compliance(const ISAInfo& isa,
+                                         const ProfileSpec& spec) {
+    ComplianceResult r;
+    r.profile = spec.name;
+    for (const auto& ext : spec.mandatory) {
+        if (!ext_present(isa, ext))
+            r.missing_mandatory.push_back(ext);
+    }
+    for (const auto& group : spec.optional_groups) {
+        // A group is satisfied if at least one member is present.
+        for (const auto& ext : group) {
+            if (ext_present(isa, ext)) {
+                r.present_optional.push_back(ext);
+                break;
+            }
+        }
+    }
+    r.passed = r.missing_mandatory.empty();
+    return r;
+}
+
+static std::string join_strings(const std::vector<std::string>& v,
+                                const std::string& sep) {
+    std::ostringstream oss;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) oss << sep;
+        oss << v[i];
+    }
+    return oss.str();
+}
+
+static void add_compliance_metrics(BenchResult& result,
+                                   const ComplianceResult& c) {
+    std::string prefix = "compliance_" + c.profile;
+    std::transform(prefix.begin(), prefix.end(), prefix.begin(),
+                   [](unsigned char ch) { return (char)std::tolower(ch); });
+
+    result.metrics.push_back({
+        prefix + "_pass",
+        c.passed, "",
+        c.profile + " mandatory extensions all present"
+    });
+    result.metrics.push_back({
+        prefix + "_missing",
+        join_strings(c.missing_mandatory, ","), "",
+        c.profile + " missing mandatory extensions"
+    });
+    result.metrics.push_back({
+        prefix + "_missing_count",
+        (int64_t)c.missing_mandatory.size(), "count",
+        c.profile + " number of missing mandatory extensions"
+    });
+
+    // ── Compliance note ────────────────────────────────────────────────────
+    std::string note = c.passed
+        ? c.profile + " compliant"
+        : c.profile + " non-compliant — missing: " +
+              join_strings(c.missing_mandatory, ", ");
+    // PMA/memory-system properties missing from the ISA string are not
+    // independently verifiable from /proc/cpuinfo — report as a caveat
+    // rather than silently failing.
+    std::vector<std::string> caveats;
+    for (const auto& ext : c.missing_mandatory) {
+        if (is_pma_property(ext))
+            caveats.push_back(ext);
+    }
+    if (!caveats.empty())
+        note += " (PMA properties " + join_strings(caveats, ", ") +
+                " assumed / not independently verifiable from ISA string)";
+    if (!c.present_optional.empty())
+        note += "; optional satisfied: " + join_strings(c.present_optional, ", ");
+
+    result.metrics.push_back({
+        prefix + "_note",
+        note, "",
+        c.profile + " compliance note"
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -809,12 +1054,26 @@ int main(int argc, char* argv[]) {
     // ── Detected extension flags ──────────────────────────────────────────
     struct { const char* name; bool val; } flags[] = {
         {"M",isa.has_M},{"A",isa.has_A},{"F",isa.has_F},{"D",isa.has_D},
-        {"C",isa.has_C},{"V",isa.has_V},
+        {"C",isa.has_C},{"V",isa.has_V},{"B",isa.has_B},
         {"Zba",isa.has_Zba},{"Zbb",isa.has_Zbb},{"Zbc",isa.has_Zbc},
         {"Zbs",isa.has_Zbs},{"Zfh",isa.has_Zfh},{"Zvfh",isa.has_Zvfh},
         {"Zicond",isa.has_Zicond},{"Zkt",isa.has_Zkt},
         {"Zbkb",isa.has_Zbkb},{"Zbkc",isa.has_Zbkc},
         {"Zknd",isa.has_Zknd},{"Zkne",isa.has_Zkne},{"Zknh",isa.has_Zknh},
+        {"Zicsr",isa.has_Zicsr},{"Zicntr",isa.has_Zicntr},
+        {"Ziccif",isa.has_Ziccif},{"Ziccrse",isa.has_Ziccrse},
+        {"Ziccamoa",isa.has_Ziccamoa},{"Zicclsm",isa.has_Zicclsm},
+        {"Za64rs",isa.has_Za64rs},{"Zihintpause",isa.has_Zihintpause},
+        {"Zic64b",isa.has_Zic64b},
+        {"Zicbom",isa.has_Zicbom},{"Zicbop",isa.has_Zicbop},
+        {"Zicboz",isa.has_Zicboz},
+        {"Zfhmin",isa.has_Zfhmin},{"Zihintntl",isa.has_Zihintntl},
+        {"Zimop",isa.has_Zimop},{"Zcmop",isa.has_Zcmop},
+        {"Zcb",isa.has_Zcb},{"Zfa",isa.has_Zfa},
+        {"Zawrs",isa.has_Zawrs},
+        {"Zvfhmin",isa.has_Zvfhmin},{"Zvbb",isa.has_Zvbb},
+        {"Zvkt",isa.has_Zvkt},{"Supm",isa.has_Supm},
+        {"Zihpm",isa.has_Zihpm},
     };
     for (auto& f : flags) {
         result.metrics.push_back({"detected_" + std::string(f.name),
@@ -842,6 +1101,11 @@ int main(int argc, char* argv[]) {
     // ── Add all metrics ───────────────────────────────────────────────────
     for (const auto& e : ext_results) {
         add_ext_metrics(result, e);
+    }
+
+    // ── Profile compliance (RVA23U64 / RVB23U64) ──────────────────────────
+    for (const auto& spec : PROFILE_TABLE) {
+        add_compliance_metrics(result, check_compliance(isa, spec));
     }
 
     // ── Composite score: sum of detected+ran extension speedups ──────────
