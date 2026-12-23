@@ -165,13 +165,14 @@ static double bench_dot(size_t N = 32 * 1024 * 1024, double target_secs = 2.0) {
         while (elapsed(t0) < target_secs) {
 #ifdef HAS_RVV
             // RVV dot product with LMUL=8
-            vfloat32m8_t acc = __riscv_vfmv_v_f_f32m8(0.0f, 1);
+            vfloat32m8_t acc = __riscv_vfmv_v_f_f32m8(
+                                   0.0f, __riscv_vsetvl_e32m8(N));
             size_t vl;
             for (size_t i = 0; i < N; i += vl) {
                 vl = __riscv_vsetvl_e32m8(N - i);
                 vfloat32m8_t va = __riscv_vle32_v_f32m8(a.data() + i, vl);
                 vfloat32m8_t vb = __riscv_vle32_v_f32m8(b.data() + i, vl);
-                acc = __riscv_vfmacc_vv_f32m8(acc, va, vb, vl);
+                acc = __riscv_vfmacc_vv_f32m8_tu(acc, va, vb, vl);
             }
             // Reduce LMUL=8 accumulator to scalar via vfredusum.
             // vfredusum_vs needs a 1-element m1 identity register.
